@@ -25,3 +25,7 @@ Thumbs.db
 .dev.vars
 .env
 .env.*
+# Local wrangler config: Cloudflare Pages D1 bindings are configured in the dashboard,
+# a committed wrangler.jsonc/toml with placeholder database_id breaks Pages deploys.
+wrangler.jsonc
+wrangler.toml

@@ -15,9 +15,33 @@ import { generateCaptcha } from './captcha.ts'
 const APP_VERSION = '2.0.1'
 
 // Web Crypto based JWT helpers for Cloudflare Workers
-// No fallback secret: a well-known default would let anyone forge an admin token. The launcher
-// creates a persisted local development secret, and deployments must configure JWT_SECRET.
+// No hardcoded fallback secret (a known default would let anyone forge an admin token).
+// Prefer `JWT_SECRET` from the environment; when it is not set (e.g. a Pages project that only
+// configured the D1 binding) a random secret is generated once and persisted in the `settings`
+// table so tokens survive restarts and the deployment still works out of the box.
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const JWT_SECRET_SETTING = 'auth.jwt_secret'
+
+async function resolveJwtSecret(c: any): Promise<string> {
+  const envSecret = c?.env?.JWT_SECRET
+  if (typeof envSecret === 'string' && envSecret.length > 0) return envSecret
+  const db = c?.get?.('db')
+  if (db) {
+    try {
+      const row = await db.prepare('SELECT value FROM settings WHERE key=?').get(JWT_SECRET_SETTING) as any
+      if (row?.value) return String(row.value)
+      const bytes = crypto.getRandomValues(new Uint8Array(32))
+      const secret = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('')
+      await db.prepare('INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+        .run(JWT_SECRET_SETTING, secret, Date.now())
+      const saved = await db.prepare('SELECT value FROM settings WHERE key=?').get(JWT_SECRET_SETTING) as any
+      if (saved?.value) return String(saved.value)
+    } catch {
+      // fall through: no usable settings table
+    }
+  }
+  throw new Error('JWT_SECRET is not configured')
+}
 
 async function generateToken(payload: any, secret?: string): Promise<string> {
   const header = { alg: 'HS256', typ: 'JWT' }
@@ -371,7 +395,7 @@ function getBaseUrl(c: any): { apiUrl: string, frontendUrl: string } {
 app.use('*', async (c, next) => {
   try {
     const db: any = createDbWrapper(c.env)
-    c.set('verifyAuth', (token: string) => verifyToken(token, c.env.JWT_SECRET))
+    c.set('verifyAuth', async (token: string) => verifyToken(token, await resolveJwtSecret(c)))
     c.set('verifySession', (sessionId: string | undefined) => validateSession(db, sessionId))
     if (c.env.TEST_AUTH === true) c.set('testAuth', true)
     db.raw = c.env.DB
@@ -395,7 +419,7 @@ const requireAuth = async (c: any, next: any) => {
     return c.json({ error: 'UNAUTHORIZED', reason: 'missing_cookies' }, 401)
   }
 
-  const payload = await verifyToken(token, c.env.JWT_SECRET)
+  const payload = await verifyToken(token, await resolveJwtSecret(c))
   if (!payload) {
     return c.json({ error: 'UNAUTHORIZED', reason: 'invalid_token' }, 401)
   }
@@ -822,7 +846,7 @@ app.post('/api/login', requireInstallation, async (c) => {
       userId: 'admin',
       email: adminEmail.value,
       role: 'admin'
-    }, c.env.JWT_SECRET)
+    }, await resolveJwtSecret(c))
     const sessionId = await createSession(db, adminEmail.value)
 
     // 设置cookies - Cloudflare Pages 使用 HTTPS（本地 http 开发时不带 Secure）
@@ -929,7 +953,7 @@ app.get('/api/auth/github/callback', async (c) => {
       }).catch(() => {})
       return c.redirect(`${frontendUrl}/login?error=email_incorrect`)
     }
-    const token = await generateToken({ userId: 'admin', email: adminEmailRow.value, role: 'admin' }, c.env.JWT_SECRET)
+    const token = await generateToken({ userId: 'admin', email: adminEmailRow.value, role: 'admin' }, await resolveJwtSecret(c))
     const sessionId = await createSession(db, adminEmailRow.value)
     const cookieOptions = { httpOnly: true, secure: c.req.url.startsWith('https:'), sameSite: 'Lax' as const, path: '/', maxAge: 60 * 60 * 24 * 7, domain: undefined }
     setCookie(c, 'auth_token', token, cookieOptions)
@@ -955,7 +979,7 @@ app.get('/api/me', requireInstallation, async (c) => {
     return c.json({ loggedIn: false, reason: 'missing_cookies' }, 401)
   }
 
-  const payload = await verifyToken(token, c.env.JWT_SECRET)
+  const payload = await verifyToken(token, await resolveJwtSecret(c))
   if (!payload) {
     return c.json({ loggedIn: false, reason: 'invalid_token' }, 401)
   }
@@ -980,7 +1004,7 @@ app.post('/api/logout', async (c) => {
   let userId = 'unknown'
   
   if (token) {
-    const payload = await verifyToken(token, c.env.JWT_SECRET)
+    const payload = await verifyToken(token, await resolveJwtSecret(c))
     if (payload) {
       userId = payload.email || payload.userId || 'admin'
     }
@@ -1018,7 +1042,7 @@ app.get('/api/system/info', async (c) => {
   const token = getCookie(c, 'auth_token')
   const sessionId = getCookie(c, 'session_id')
   const authenticated = !!token && !!sessionId
-    && !!(await verifyToken(token, c.env.JWT_SECRET))
+    && !!(await verifyToken(token, await resolveJwtSecret(c)))
     && !!(await c.get('verifySession')?.(sessionId))
   if (authenticated) {
     try {

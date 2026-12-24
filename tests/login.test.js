@@ -96,3 +96,25 @@ test('login creates a server-side session; logout revokes it and stale cookies s
   const notes = await app.request('https://pages.example/api/notes', { headers: { cookie: cookies } }, env);
   assert.equal(notes.status, 401);
 });
+
+test('login works without a JWT_SECRET env: a random secret is generated once and persisted in settings', async () => {
+  const db = new D1();
+  db.db.prepare('UPDATE settings SET value=? WHERE key=?').run(passwordHash('correct-password'), 'admin.password_hash');
+  // Cloudflare Pages deployment that only configured the D1 binding (no JWT_SECRET variable).
+  const env = { DB: db };
+  const cookieHeader = (response) => response.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+
+  const login = await app.request('https://pages.example/api/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@example.com', password: 'correct-password' }),
+  }, env);
+  assert.equal(login.status, 200, await login.clone().text());
+
+  const stored = db.db.prepare('SELECT value FROM settings WHERE key=?').get('auth.jwt_secret');
+  assert.ok(stored && typeof stored.value === 'string' && stored.value.length === 64);
+
+  // The generated secret is reused (tokens verify across requests).
+  const me = await app.request('https://pages.example/api/me', { headers: { cookie: cookieHeader(login) } }, env);
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).loggedIn, true);
+});

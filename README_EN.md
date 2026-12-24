@@ -109,6 +109,8 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 
 > Note: configure the D1 binding in the dashboard only—do not commit `wrangler.jsonc` / `wrangler.toml` to the repository. If their `database_id` is not a real UUID (e.g. the database name `xa-note-db`), the Pages build fails with `Invalid database UUID`.
 
+> Optional: add `JWT_SECRET` (recommended, a random string) under **Settings > Variables and Secrets** for signing login tokens. Login also works without it—on first login a random secret is generated and stored in the `settings` table.
+
 #### Step 6: Post-Deployment Steps
 
 1. **Visit your site**: `https://your-project.pages.dev`

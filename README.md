@@ -109,6 +109,8 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 
 > 注意：D1 绑定在控制台配置即可，请勿在仓库中提交 `wrangler.jsonc` / `wrangler.toml`。如果其中的 `database_id` 不是真实的 UUID（例如写成数据库名 `xa-note-db`），Pages 构建会报 `Invalid database UUID` 并导致部署失败。
 
+> 可选：**设置 > 变量和机密** 添加 `JWT_SECRET`（推荐，随机字符串）用于签发登录令牌；不配置也能正常登录——首次登录会自动生成一个随机密钥并保存到数据库的 `settings` 表。
+
 
 #### 步骤 6: 部署后操作
 

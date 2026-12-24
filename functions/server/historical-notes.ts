@@ -31,7 +31,8 @@ export const HISTORY_LIST = `SELECT seq AS id, title, updated_at, created_at FRO
 export const HISTORY_COUNT = `(SELECT COUNT(*) FROM note_versions WHERE note_id = notes.id)`
 export const HISTORY_USAGE = `${HISTORY_COUNT} AS version_count`
 export const SUMMARY_CONTENT = `substr(COALESCE(content, ''), 1, 200) || CASE WHEN length(COALESCE(content, '')) > 200 THEN '…' ELSE '' END AS content`
-export const NOTE_SUMMARY = `id, title, ${SUMMARY_CONTENT}, tags, category_id, created_at, updated_at, ${HISTORY_USAGE}`
+export const SHARED_FLAG = `EXISTS (SELECT 1 FROM shares s WHERE s.note_id = notes.id AND (s.expires_at IS NULL OR s.expires_at > CAST(strftime('%s','now') AS INTEGER) * 1000)) AS is_shared`
+export const NOTE_SUMMARY = `id, title, ${SUMMARY_CONTENT}, tags, category_id, created_at, updated_at, ${HISTORY_USAGE}, ${SHARED_FLAG}`
 
 type NoteRecord = {
   id: string; title: string; content: string; tags: string; category_id: string

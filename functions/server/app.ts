@@ -12,7 +12,7 @@ import { generateCaptcha } from './captcha.ts'
 
 // 版本号与 package.json 保持一致（不使用 JSON import attributes：Cloudflare Pages 构建用的旧版
 // wrangler/esbuild 不支持 `import ... with { type: 'json' }` 语法）。
-const APP_VERSION = '2.0.1'
+const APP_VERSION = '2.1.0'
 
 // Web Crypto based JWT helpers for Cloudflare Workers
 // No hardcoded fallback secret (a known default would let anyone forge an admin token).

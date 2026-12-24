@@ -43,13 +43,13 @@ If you find this project helpful, please give it a `Star`.
 - **Keyboard shortcuts**: Boost productivity with hotkeys
 - **System monitoring**: Built-in log management with filtering and viewing capabilities
 
-## 📌 What's New in 2.0.1
+## 📌 What's New in v2
 
 - **Version history**: Saves automatically keep historical versions, which can be previewed and restored.
 - **UI refinement**: Smaller fonts in the note list, note view/editor and categories; a more compact layout.
 - **Security hardening**: Fixed a routing leak in the previous server versions.
 - **Deployment**:
-  - Docker image updated to `awinds/xa-note:2.0.1` (`latest` also points to 2.0.1);
+  - Docker image updated to `awinds/xa-note:latest`;
 
 ## 🚀 Quick Deployment Guide
 

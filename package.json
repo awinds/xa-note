@@ -7,7 +7,7 @@
     "postinstall": "echo 'Dependencies installed for Cloudflare Pages'",
     "dev:cloudflare": "node scripts/start-cloudflare.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "build": "for f in assets/*.js scripts/*.mjs; do node --check \"$f\" || exit 1; done",
+    "build": "node scripts/check-assets.mjs",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {

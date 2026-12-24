@@ -2,16 +2,17 @@
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { nanoid } from 'nanoid'
+import {
+  HISTORY_LIST, HISTORY_USAGE, NOTE_SUMMARY,
+  authorizeNoteRoute, batchChanges, createNoteStatements, ensureWriteResult, initNoteOperations,
+  logNoteChange, moveCategoryNotes, noteHttpError, parseVersionRequest,
+  restoreHistoryStatements, tagsForUpdate, validRevision, versionChanged
+} from './historical-notes.ts'
+import { generateCaptcha } from './captcha.ts'
+
 // 版本号与 package.json 保持一致（不使用 JSON import attributes：Cloudflare Pages 构建用的旧版
 // wrangler/esbuild 不支持 `import ... with { type: 'json' }` 语法）。
 const APP_VERSION = '2.0.1'
-import {
-  HISTORY_LIST, HISTORY_USAGE, NOTE_SUMMARY, NOTE_OPERATIONS_SCHEMA, HISTORY_COUNT,
-  atomic, authorizeNoteRoute, batchChanges, createNoteStatements, ensureWriteResult, initNoteOperations,
-  logNoteChange, moveCategoryNotes, noteHttpError, parseVersionRequest,
-  restoreHistoryStatements, splitVersionTransaction, tagsForUpdate, validRevision, versionChanged
-} from './historical-notes.ts'
-import { generateCaptcha } from './captcha.ts'
 
 // Web Crypto based JWT helpers for Cloudflare Workers
 // No fallback secret: a well-known default would let anyone forge an admin token. The launcher

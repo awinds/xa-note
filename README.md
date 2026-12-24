@@ -4,7 +4,7 @@
 
 XA Note 是一款**轻量级、可完全自托管的个人笔记系统**，由您自行部署和管理，专为注重**隐私、安全与可控性**的用户设计。系统支持 Markdown 编辑、分类管理、标签系统和全文检索，提供流畅的写作体验与清晰的知识结构。
 
-作者博客：[https://www.xiaoa.me](https://www.xiaoa.me)
+作者博客：[https://www.halfidle.com](https://www.halfidle.com)
 
 如果项目对你有所帮助，麻烦给个 `Star` 。
 
@@ -43,7 +43,28 @@ XA Note 是一款**轻量级、可完全自托管的个人笔记系统**，由�
 - **键盘快捷键**：提高操作效率
 - **系统监控**：内置日志管理系统，支持操作记录查看和过滤
 
+## 📌 2.0.1 更新内容
+
+- **历史版本**：保存时自动保留历史版本，支持预览与恢复。
+- **界面优化**：笔记列表、笔记显示和编辑、分类等字体改小，界面更紧凑。
+- **安全加固**：修复之前服务可能路由泄漏问题。
+- **部署**：
+  - Docker 镜像更新至 `awinds/xa-note:2.0.1`（`latest` 同步指向 2.0.1）；
+
 ## 🚀 快速部署指南
+
+### 本地调试
+
+要求 Node.js 22.18 或更高版本。首次运行时安装依赖并启动：
+
+```bash
+npm ci
+npm run dev:cloudflare
+```
+
+打开 <http://localhost:8790>。脚本使用本地 `.wrangler/state` 持久化 D1（首次启动会执行 `d1-init.sql` 和 `migrations/` 中缺失的升级，不清空现有笔记）；可通过 `--port` 或 `PORT` 换端口，用 `--ip 0.0.0.0` 对外提供访问（同时请设置独立的 `JWT_SECRET`，可用 `.dev.vars`）。
+
+> 只用于本地测试：数据在 `.wrangler/`，不写入线上 D1。
 
 ### 方法一：Cloudflare部署
 
@@ -60,13 +81,14 @@ wrangler d1 create xa-note-db
 ```
 
 #### 步骤 3: 导入数据表结构
-手动复制 `d1-init.sql` (*6张表*) 在 D1 数据库控制台导入 
+手动复制 `d1-init.sql` (*7张表*) 在 D1 数据库控制台导入 
 
 *或* 脚本导入：
 ```bash
-# 使用架构和默认数据初始化数据库
+# 使用架构和默认数据初始化数据库和升级1.0.0数据库
 wrangler d1 execute xa-note-db --file=d1-init.sql
 ```
+
 
 #### 步骤 4: 创建项目
 1. 前往 **Cloudflare 控制台** > **Workers和Pages** > **创建应用程序** > **想要部署 Pages？开始使用**
@@ -96,6 +118,8 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 ---
 
 ### 方法二：Docker部署
+
+> 当前版本 **2.0.1**；`latest` 与 `2.0.1` 指向同一镜像。从旧版 2.0.0 升级：先 `docker pull awinds/xa-note:latest`，再删除旧容器后用相同 `-p/-v/-e` 参数重新 `docker run`（数据卷 `/var/xa-note/data` 保持不变即可保留数据）。
 
 #### **一键部署**
 ```bash
@@ -149,7 +173,7 @@ server {
 
 ## 📄 许可证
 
-本项目采用 MIT 许可证。
+本项目采用 MIT（附带 NO CLAUDE License）许可证，详情请参阅 [LICENSE](LICENSE) 文件。
 
 ## 🙏 致谢
 

@@ -2,14 +2,28 @@
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { nanoid } from 'nanoid'
+import packageJson from '../../package.json' with { type: 'json' }
+import {
+  HISTORY_LIST, HISTORY_USAGE, NOTE_SUMMARY, NOTE_OPERATIONS_SCHEMA, HISTORY_COUNT,
+  atomic, authorizeNoteRoute, batchChanges, createNoteStatements, ensureWriteResult, initNoteOperations,
+  logNoteChange, moveCategoryNotes, noteHttpError, parseVersionRequest,
+  restoreHistoryStatements, splitVersionTransaction, tagsForUpdate, validRevision, versionChanged
+} from './historical-notes.ts'
+import { generateCaptcha } from './captcha.ts'
 
 // Web Crypto based JWT helpers for Cloudflare Workers
+// No fallback secret: a well-known default would let anyone forge an admin token. The launcher
+// creates a persisted local development secret, and deployments must configure JWT_SECRET.
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
 async function generateToken(payload: any, secret?: string): Promise<string> {
   const header = { alg: 'HS256', typ: 'JWT' }
-  const jwtSecret = secret || 'default-secret'
+  if (!secret) throw new Error('JWT_SECRET is not configured')
+  const jwtSecret = secret
+  const body = { ...payload, iat: Date.now(), exp: Date.now() + TOKEN_TTL_MS }
   const encoder = new TextEncoder()
   const headerB64 = btoa(JSON.stringify(header)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
-  const payloadB64 = btoa(JSON.stringify(payload)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
+  const payloadB64 = btoa(JSON.stringify(body)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_')
   const data = headerB64 + '.' + payloadB64
   const key = await crypto.subtle.importKey(
     'raw',
@@ -28,7 +42,8 @@ async function verifyToken(token: string, secret?: string): Promise<any> {
     const parts = token.split('.')
     if (parts.length !== 3) return null
     const [headerB64, payloadB64, signatureB64] = parts
-    const jwtSecret = secret || 'default-secret'
+    if (!secret) return null
+    const jwtSecret = secret
     const encoder = new TextEncoder()
     const data = headerB64 + '.' + payloadB64
     const key = await crypto.subtle.importKey(
@@ -42,6 +57,8 @@ async function verifyToken(token: string, secret?: string): Promise<any> {
     const isValid = await crypto.subtle.verify('HMAC', key, signature, encoder.encode(data))
     if (!isValid) return null
     const payload = JSON.parse(atob(payloadB64.replace(/-/g, '+').replace(/_/g, '/')))
+    // Tokens issued before the exp claim existed stay valid until their cookie expires.
+    if (typeof payload.exp === 'number' && Date.now() > payload.exp) return null
     return payload
   } catch (error) {
     return null
@@ -50,6 +67,38 @@ async function verifyToken(token: string, secret?: string): Promise<any> {
 
 function generateSessionId(): string {
   return nanoid()
+}
+
+// Server-side sessions: the cookie carries a random token, the database stores only its SHA-256
+// digest, so a leaked database cannot be replayed as a cookie and logout can revoke the session.
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+  return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+async function createSession(db: any, userId: string, ttlMs = TOKEN_TTL_MS): Promise<string> {
+  const token = generateSessionId()
+  const now = Date.now()
+  await db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now).catch(() => {})
+  await db.prepare('INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+    .run(await sha256Hex(token), userId, now + ttlMs, now)
+  return token
+}
+
+async function validateSession(db: any, sessionId: string | undefined): Promise<boolean> {
+  if (!sessionId) return false
+  try {
+    const row = await db.prepare('SELECT expires_at FROM sessions WHERE id=?').get(await sha256Hex(sessionId)) as any
+    return !!row && typeof row.expires_at === 'number' && row.expires_at > Date.now()
+  } catch {
+    // A missing sessions table (database not installed yet) means no valid session.
+    return false
+  }
+}
+
+async function destroySession(db: any, sessionId: string | undefined): Promise<void> {
+  if (!sessionId) return
+  try { await db.prepare('DELETE FROM sessions WHERE id=?').run(await sha256Hex(sessionId)) } catch { /* already gone */ }
 }
 
 // Password hashing using Web Crypto with salt and iterations
@@ -88,6 +137,21 @@ async function hashPassword(password: string): Promise<string> {
   
   // Convert to base64
   return btoa(String.fromCharCode(...combined))
+}
+
+// Share passwords are hashed in the same format as the admin password; rows created before
+// this change still hold plaintext and are compared as-is (and upgraded on a successful view).
+function isPasswordHash(stored: unknown): stored is string {
+  return typeof stored === 'string' && stored.length === 64 && /^[A-Za-z0-9+/=]+$/.test(stored)
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder()
+  const left = encoder.encode(a), right = encoder.encode(b)
+  const length = Math.max(left.length, right.length)
+  let diff = left.length ^ right.length
+  for (let i = 0; i < length; i++) diff |= (left[i] ?? 0) ^ (right[i] ?? 0)
+  return diff === 0
 }
 
 async function comparePassword(password: string, stored: string): Promise<boolean> {
@@ -140,36 +204,47 @@ async function comparePassword(password: string, stored: string): Promise<boolea
 type Bindings = {
   DB?: any
   JWT_SECRET?: string
+  TEST_AUTH?: boolean
 }
 
 type Variables = {
   db: any
   user?: any
+  verifyAuth?: (token: string) => Promise<any>
+  verifySession?: (sessionId: string | undefined) => Promise<boolean>
+  testAuth?: boolean
 }
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 // D1 wrapper helpers
-function dbPrepare(rawDb: any, sql: string) {
+// The wrapper keeps the SQL text and bound values on each statement (`__sql`/`__params`) so that
+// `db.batch` can hand native D1PreparedStatements to the real D1 binding (D1 batch() reads
+// `.statement`/`.params` and does not accept these convenience wrappers directly).
+function dbPrepare(rawDb: any, sql: string, bound: any[] = []) {
   return {
+    __sql: sql,
+    __params: bound,
+    bind(...params: any[]) {
+      return dbPrepare(rawDb, sql, [...bound, ...params])
+    },
     async get(...params: any[]) {
+      const all = [...bound, ...params]
       const stmt = rawDb.prepare(sql)
-      if (params.length > 0) {
-        const r = await stmt.bind(...params).first()
-        return r || null
-      }
-      const r = await stmt.first()
+      const r = all.length > 0 ? await stmt.bind(...all).first() : await stmt.first()
       return r || null
     },
     async all(...params: any[]) {
+      const all = [...bound, ...params]
       const stmt = rawDb.prepare(sql)
-      const r = params.length > 0 ? await stmt.bind(...params).all() : await stmt.all()
+      const r = all.length > 0 ? await stmt.bind(...all).all() : await stmt.all()
       return r.results || []
     },
     async run(...params: any[]) {
+      const all = [...bound, ...params]
       const stmt = rawDb.prepare(sql)
-      const r = params.length > 0 ? await stmt.bind(...params).run() : await stmt.run()
-      return { changes: r.changes || 0, lastInsertRowid: r.meta?.last_row_id ?? null }
+      const r = all.length > 0 ? await stmt.bind(...all).run() : await stmt.run()
+      return { changes: r.meta?.changes ?? r.changes ?? 0, lastInsertRowid: r.meta?.last_row_id ?? null, results: r.results }
     }
   }
 }
@@ -181,13 +256,30 @@ function createDbWrapper(env: Bindings) {
     prepare(sql: string) {
       return dbPrepare(raw, sql)
     },
+    rawPrepare(sql: string) {
+      return {
+        __sql: sql,
+        __params: [] as any[],
+        bind(...params: any[]) {
+          return {
+            __sql: sql,
+            __params: params,
+            run: () => {
+              const statement = raw.prepare(sql)
+              return params.length > 0 ? statement.bind(...params).run() : statement.run()
+            }
+          }
+        }
+      }
+    },
     async isInstalled() {
       try {
         const r = await raw.prepare('SELECT value FROM settings WHERE key = ?').bind('system.installed').first()
         return r?.value === '1'
       } catch (error) {
-        // If table doesn't exist, system is not installed
-        return false
+        // Only a missing schema means that installation has not started.
+        if (typeof error === 'object' && error !== null && String((error as { message?: unknown }).message).includes('no such table')) return false
+        throw error
       }
     }
   }
@@ -247,14 +339,22 @@ const DATABASE_SCHEMA = `
     user_agent TEXT,
     created_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);
 `;
 
 // 获取当前环境的基础URL
 function getBaseUrl(c: any): { apiUrl: string, frontendUrl: string } {
-  const host = c.req.header('host') || 'localhost:9915'
-  const protocol = c.req.header('x-forwarded-proto') || 
-                   c.req.header('cf-visitor') ? 'https' : 
-                   (host.includes('localhost') ? 'http' : 'https')
+  const host = c.req.header('host') || new URL(c.req.url).host || 'localhost:9915'
+  // Precedence, not truthiness: combining a header with an expression using || turns every request into HTTPS.
+  const forwarded = c.req.header('x-forwarded-proto') || c.req.header('cf-visitor')
+  const protocol = forwarded ? 'https' : (host.startsWith('localhost:') || host.startsWith('127.0.0.1:') ? 'http' : new URL(c.req.url).protocol.slice(0, -1))
   
   // Cloudflare Pages环境
   const baseUrl = `${protocol}://${host}`
@@ -267,17 +367,24 @@ function getBaseUrl(c: any): { apiUrl: string, frontendUrl: string } {
 // 中间件：初始化数据库
 app.use('*', async (c, next) => {
   try {
-    const db = createDbWrapper(c.env)
+    const db: any = createDbWrapper(c.env)
+    c.set('verifyAuth', (token: string) => verifyToken(token, c.env.JWT_SECRET))
+    c.set('verifySession', (sessionId: string | undefined) => validateSession(db, sessionId))
+    if (c.env.TEST_AUTH === true) c.set('testAuth', true)
+    db.raw = c.env.DB
+    initNoteOperations(db)
     c.set('db', db)
-    await next()
+    if (c.req.path.startsWith('/api/') && c.req.path !== '/api/health') await db.init()
   } catch (err) {
-    console.error('D1 binding not found:', err)
-    return c.json({ error: 'D1 binding not found' }, 500)
+    console.error('D1 binding unavailable:', err)
+    return c.json({ error: 'D1 binding unavailable' }, 500)
   }
+  await next()
 })
 
 // 认证中间件
 const requireAuth = async (c: any, next: any) => {
+  if (c.get('testAuth') === true) { c.set('user', { userId: 'test-admin', email: 'test@example.com', role: 'admin' }); return next() }
   const token = getCookie(c, 'auth_token')
   const sessionId = getCookie(c, 'session_id')
   
@@ -285,9 +392,14 @@ const requireAuth = async (c: any, next: any) => {
     return c.json({ error: 'UNAUTHORIZED', reason: 'missing_cookies' }, 401)
   }
 
-  const payload = await verifyToken(token)
+  const payload = await verifyToken(token, c.env.JWT_SECRET)
   if (!payload) {
     return c.json({ error: 'UNAUTHORIZED', reason: 'invalid_token' }, 401)
+  }
+
+  // The JWT alone is not enough: a revoked/expired session must stop working immediately.
+  if (!(await c.get('verifySession')?.(sessionId))) {
+    return c.json({ error: 'UNAUTHORIZED', reason: 'invalid_session' }, 401)
   }
 
   c.set('user', payload)
@@ -324,6 +436,7 @@ const preventReinstall = async (c: any, next: any) => {
 app.get('/api/health', (c) => {
   return c.json({ 
     status: 'ok', 
+    version: packageJson.version,
     platform: 'cloudflare-pages',
     database: 'd1',
     timestamp: new Date().toISOString()
@@ -422,11 +535,12 @@ app.get('/api/logs', requireAuth, async (c) => {
       LIMIT ? OFFSET ?
     `).all(...queryParams, limit, offset)
     
-    // 解析details字段
-    const parsedLogs = logs.map((log: any) => ({
-      ...log,
-      details: log.details ? JSON.parse(log.details) : null
-    }))
+    // 解析details字段（损坏的历史记录不应让整个日志接口 500）
+    const parsedLogs = logs.map((log: any) => {
+      let details = null
+      if (log.details) { try { details = JSON.parse(log.details) } catch { details = null } }
+      return { ...log, details }
+    })
     
     return c.json({
       logs: parsedLogs,
@@ -482,13 +596,9 @@ app.post('/api/install', preventReinstall, async (c) => {
       return c.json({ error: 'Admin password must be at least 6 characters' }, 400)
     }
 
-    // 初始化数据库结构
+    // 同一批次创建表、索引和设置；失败时不会留下半安装状态。
     const statements = DATABASE_SCHEMA.split(';').filter(stmt => stmt.trim())
-    for (const stmt of statements) {
-      if (stmt.trim()) {
-        await db.prepare(stmt).run()
-      }
-    }
+    await db.batch(statements.map((stmt: string) => db.prepare(`${stmt};`)))
 
     // 生成密码哈希
     const passwordHash = await hashPassword(adminPassword)
@@ -660,7 +770,7 @@ app.post('/api/login', requireInstallation, async (c) => {
         })
       })
 
-      const turnstileResult = await turnstileResponse.json()
+      const turnstileResult = await turnstileResponse.json<{ success: boolean }>()
       if (!turnstileResult.success) {
         return c.json({ ok: false, error: 'turnstile_failed' }, 400)
       }
@@ -674,7 +784,7 @@ app.post('/api/login', requireInstallation, async (c) => {
       return c.json({ ok: false, reason: 'admin_not_configured' }, 500)
     }
 
-    // 验证邮箱
+    // Verify the email/password credential pair; GitHub's email mismatch is handled in its callback.
     if (email !== adminEmail.value) {
       // 记录失败的登录尝试
       await logAction(db, {
@@ -685,7 +795,8 @@ app.post('/api/login', requireInstallation, async (c) => {
         ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
         user_agent: c.req.header('user-agent') || 'unknown'
       })
-      return c.json({ ok: false, error: 'email_incorrect' }, 401)
+      // Do not conflate this with the OAuth-only GitHub email mismatch error.
+      return c.json({ ok: false, error: 'invalid_credentials' }, 401)
     }
 
     // 验证密码
@@ -703,18 +814,19 @@ app.post('/api/login', requireInstallation, async (c) => {
       return c.json({ ok: false, error: 'invalid_credentials' }, 401)
     }
 
-    // 生成JWT token和session ID
+    // 生成JWT token和服务端会话（session_id 仅存摘要）
     const token = await generateToken({
       userId: 'admin',
       email: adminEmail.value,
       role: 'admin'
-    })
-    const sessionId = generateSessionId()
+    }, c.env.JWT_SECRET)
+    const sessionId = await createSession(db, adminEmail.value)
 
-    // 设置cookies - Cloudflare Pages 使用 HTTPS
+    // 设置cookies - Cloudflare Pages 使用 HTTPS（本地 http 开发时不带 Secure）
+    const secureCookies = c.req.url.startsWith('https:')
     setCookie(c, 'auth_token', token, {
       httpOnly: true,
-      secure: true,
+      secure: secureCookies,
       sameSite: 'Lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 7, // 7天
@@ -722,7 +834,7 @@ app.post('/api/login', requireInstallation, async (c) => {
     })
     setCookie(c, 'session_id', sessionId, {
       httpOnly: true,
-      secure: true,
+      secure: secureCookies,
       sameSite: 'Lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 7, // 7天
@@ -749,41 +861,23 @@ app.post('/api/login', requireInstallation, async (c) => {
 // GitHub OAuth
 app.get('/api/auth/github', requireInstallation, async (c) => {
   const db = c.get('db') as any
-  
   try {
     const enableGithub = await db.prepare('SELECT value FROM settings WHERE key = ?').get('login.enable_github') as any
-    if (!enableGithub || enableGithub.value !== '1') {
-      return c.json({ error: 'GitHub login not enabled' }, 400)
-    }
-
+    if (!enableGithub || enableGithub.value !== '1') return c.json({ error: 'GitHub login not enabled' }, 400)
     const clientIdRow = await db.prepare('SELECT value FROM settings WHERE key = ?').get('github.client_id') as any
-    if (!clientIdRow || !clientIdRow.value) {
-      return c.json({ error: 'GitHub client ID not configured' }, 500)
-    }
-
+    const clientSecretRow = await db.prepare('SELECT value FROM settings WHERE key = ?').get('github.client_secret') as any
+    if (!clientIdRow?.value || !clientSecretRow?.value) return c.json({ error: 'GitHub OAuth configuration incomplete' }, 500)
     const { apiUrl, frontendUrl } = getBaseUrl(c)
     const redirectUri = `${apiUrl}/api/auth/github/callback`
     const state = nanoid(32)
-    
-    // 保存 state 和前端URL 到 cookie 用于验证和重定向
-    setCookie(c, 'github_oauth_state', state, {
-      httpOnly: true,
-      maxAge: 600, // 10 分钟
-      path: '/'
-    })
-    
-    setCookie(c, 'github_oauth_frontend', frontendUrl, {
-      httpOnly: true,
-      maxAge: 600, // 10 分钟
-      path: '/'
-    })
-
+    // Scope values must be separated with a literal space, not "+" (encodeURIComponent also turns that into %20).
+    setCookie(c, 'github_oauth_state', state, { httpOnly: true, sameSite: 'Lax', secure: c.req.url.startsWith('https:'), maxAge: 600, path: '/' })
+    setCookie(c, 'github_oauth_frontend', frontendUrl, { httpOnly: true, sameSite: 'Lax', secure: c.req.url.startsWith('https:'), maxAge: 600, path: '/' })
     const authUrl = new URL('https://github.com/login/oauth/authorize')
     authUrl.searchParams.set('client_id', clientIdRow.value)
     authUrl.searchParams.set('redirect_uri', redirectUri)
-    authUrl.searchParams.set('scope', 'user:email')
+    authUrl.searchParams.set('scope', 'read:user user:email')
     authUrl.searchParams.set('state', state)
-
     return c.redirect(authUrl.toString())
   } catch (error) {
     console.error('GitHub OAuth init error:', error)
@@ -793,115 +887,58 @@ app.get('/api/auth/github', requireInstallation, async (c) => {
 
 app.get('/api/auth/github/callback', async (c) => {
   const db = c.get('db') as any
-  
+  const savedFrontend = getCookie(c, 'github_oauth_frontend')
+  let frontendUrl = savedFrontend || getBaseUrl(c).frontendUrl
   try {
     const code = c.req.query('code')
     const state = c.req.query('state')
     const savedState = getCookie(c, 'github_oauth_state')
-    const frontendUrl = getCookie(c, 'github_oauth_frontend') || getBaseUrl(c).frontendUrl
-
-    if (!code || !state || state !== savedState) {
-      return c.redirect(`${frontendUrl}/login?error=oauth_failed`)
-    }
-
-    // 清除 state 和 frontend URL cookies
-    deleteCookie(c, 'github_oauth_state')
-    deleteCookie(c, 'github_oauth_frontend')
-
+    if (!code || !state || !savedState || state !== savedState) return c.redirect(`${frontendUrl}/login?error=oauth_failed`)
+    deleteCookie(c, 'github_oauth_state'); deleteCookie(c, 'github_oauth_frontend')
     const clientIdRow = await db.prepare('SELECT value FROM settings WHERE key = ?').get('github.client_id') as any
     const clientSecretRow = await db.prepare('SELECT value FROM settings WHERE key = ?').get('github.client_secret') as any
-
-    if (!clientIdRow?.value || !clientSecretRow?.value) {
-      return c.redirect(`${frontendUrl}/login?error=oauth_config`)
-    }
-
-    // 交换 access token
+    if (!clientIdRow?.value || !clientSecretRow?.value) return c.redirect(`${frontendUrl}/login?error=oauth_config`)
     const tokenResponse = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: {
-        'Accept': 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        client_id: clientIdRow.value,
-        client_secret: clientSecretRow.value,
-        code: code,
-      })
+      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: clientIdRow.value, client_secret: clientSecretRow.value, code, redirect_uri: `${getBaseUrl(c).apiUrl}/api/auth/github/callback` }),
     })
-
-    const tokenData = await tokenResponse.json()
-    
-    if (!tokenData.access_token) {
-      return c.redirect(`${frontendUrl}/login?error=oauth_token`)
-    }
-
-    // 获取用户信息
-    const userResponse = await fetch('https://api.github.com/user', {
-      headers: {
-        'Authorization': `Bearer ${tokenData.access_token}`,
-        'Accept': 'application/vnd.github.v3+json',
-      }
-    })
-
-    const userData = await userResponse.json()
-
-    // 获取用户邮箱
-    const emailResponse = await fetch('https://api.github.com/user/emails', {
-      headers: {
-        'Authorization': `Bearer ${tokenData.access_token}`,
-        'Accept': 'application/vnd.github.v3+json',
-      }
-    })
-
-    const emailData = await emailResponse.json()
-    const primaryEmail = emailData.find((email: any) => email.primary)?.email || userData.email
-
-    // 检查是否是管理员邮箱
+    const tokenData = await tokenResponse.json<{ access_token?: string }>()
+    if (!tokenResponse.ok || !tokenData.access_token) return c.redirect(`${frontendUrl}/login?error=oauth_token`)
+    const headers = { Authorization: `Bearer ${tokenData.access_token}`, Accept: 'application/vnd.github+json' }
+    const userResponse = await fetch('https://api.github.com/user', { headers })
+    const userData = await userResponse.json<{ login?: string; email?: string | null }>()
+    if (!userResponse.ok || !userData.login) return c.redirect(`${frontendUrl}/login?error=oauth_error`)
+    deleteCookie(c, 'github_oauth_frontend')
+    // Match against any verified email on the authorized GitHub account, not only the primary address.
+    const emailResponse = await fetch('https://api.github.com/user/emails', { headers })
+    const emails = await emailResponse.json<{ email?: string; primary?: boolean; verified?: boolean }[]>()
+    if (!emailResponse.ok || !Array.isArray(emails)) return c.redirect(`${frontendUrl}/login?error=oauth_error`)
+    const allowed = new Set(emails.filter(e => e?.verified === true && typeof e.email === 'string').map(e => e.email!.trim().toLowerCase()))
     const adminEmailRow = await db.prepare('SELECT value FROM settings WHERE key = ?').get('admin.email') as any
-    if (!adminEmailRow || primaryEmail !== adminEmailRow.value) {
+    const adminEmail = String(adminEmailRow?.value || '').trim().toLowerCase()
+    if (!allowed.size || !adminEmail) return c.redirect(`${frontendUrl}/login?error=email_incorrect`)
+    if (!allowed.has(adminEmail)) {
+      await logAction(db, {
+        user_id: adminEmail,
+        action: 'login', target_type: 'user',
+        details: { success: false, reason: 'email_incorrect', method: 'github', github_user: userData.login },
+        ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown', user_agent: c.req.header('user-agent') || 'unknown',
+      }).catch(() => {})
       return c.redirect(`${frontendUrl}/login?error=email_incorrect`)
     }
-
-    // 生成JWT token
-    const token = await generateToken({
-      userId: 'admin',
-      email: adminEmailRow.value,
-      role: 'admin'
-    })
-
-    // 生成session ID
-    const sessionId = generateSessionId()
-
-    // Cloudflare Pages 使用 HTTPS
-    const cookieOptions = {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'Lax' as const,
-      path: '/',
-      maxAge: 60 * 60 * 24 * 7, // 7 天
-      domain: undefined
-    }
-
-    // 设置认证cookies
+    const token = await generateToken({ userId: 'admin', email: adminEmailRow.value, role: 'admin' }, c.env.JWT_SECRET)
+    const sessionId = await createSession(db, adminEmailRow.value)
+    const cookieOptions = { httpOnly: true, secure: c.req.url.startsWith('https:'), sameSite: 'Lax' as const, path: '/', maxAge: 60 * 60 * 24 * 7, domain: undefined }
     setCookie(c, 'auth_token', token, cookieOptions)
     setCookie(c, 'session_id', sessionId, cookieOptions)
-
-    // 记录成功的GitHub登录
     await logAction(db, {
-      user_id: adminEmailRow.value,
-      action: 'login',
-      target_type: 'user',
+      user_id: adminEmailRow.value, action: 'login', target_type: 'user',
       details: { success: true, method: 'github', github_user: userData.login },
-      ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-      user_agent: c.req.header('user-agent') || 'unknown'
+      ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown', user_agent: c.req.header('user-agent') || 'unknown',
     })
-
-    // 重定向回前端
     return c.redirect(`${frontendUrl}/`)
-
   } catch (error) {
     console.error('GitHub OAuth callback error:', error)
-    const frontendUrl = getCookie(c, 'github_oauth_frontend') || getBaseUrl(c).frontendUrl
     return c.redirect(`${frontendUrl}/login?error=oauth_error`)
   }
 })
@@ -915,13 +952,17 @@ app.get('/api/me', requireInstallation, async (c) => {
     return c.json({ loggedIn: false, reason: 'missing_cookies' }, 401)
   }
 
-  const payload = await verifyToken(token)
+  const payload = await verifyToken(token, c.env.JWT_SECRET)
   if (!payload) {
     return c.json({ loggedIn: false, reason: 'invalid_token' }, 401)
   }
 
-  return c.json({ 
-    loggedIn: true, 
+  if (!(await c.get('verifySession')?.(sessionId))) {
+    return c.json({ loggedIn: false, reason: 'invalid_session' }, 401)
+  }
+
+  return c.json({
+    loggedIn: true,
     email: payload.email,
     role: payload.role
   })
@@ -936,12 +977,15 @@ app.post('/api/logout', async (c) => {
   let userId = 'unknown'
   
   if (token) {
-    const payload = await verifyToken(token)
+    const payload = await verifyToken(token, c.env.JWT_SECRET)
     if (payload) {
       userId = payload.email || payload.userId || 'admin'
     }
   }
   
+  // 撤销服务端会话：即使 JWT 未过期，旧 cookie 也不能再使用
+  await destroySession(db, getCookie(c, 'session_id'))
+
   // 记录登出操作
   await logAction(db, {
     user_id: userId,
@@ -951,45 +995,38 @@ app.post('/api/logout', async (c) => {
     ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
     user_agent: c.req.header('user-agent') || 'unknown'
   })
-  
+
   deleteCookie(c, 'auth_token', { path: '/' })
   deleteCookie(c, 'session_id', { path: '/' })
   return c.json({ ok: true })
 })
 
-// 获取系统信息
+// 获取系统信息（公开：前端登录前用 platform 判断环境；笔记/分类数量仅登录后返回）
 app.get('/api/system/info', async (c) => {
   const db = c.get('db') as any
-  
-  try {
-    // 获取数据库统计信息
-    const notesCount = await db.prepare('SELECT COUNT(*) as count FROM notes').get() as any
-    const categoriesCount = await db.prepare('SELECT COUNT(*) as count FROM categories').get() as any
-    
-    return c.json({
-      name: 'XA Note',
-      version: '1.0.0',
-      platform: 'cloudflare-pages', // 标识为Cloudflare Pages环境
-      database: 'd1', // 标识使用D1数据库
-      timestamp: new Date().toISOString(),
-      notesCount: notesCount?.count || 0,
-      categoriesCount: categoriesCount?.count || 0,
-      databaseSize: 'N/A' // D1不提供文件大小信息
-    })
-  } catch (error) {
-    return c.json({
-      name: 'XA Note',
-      version: '1.0.0',
-      platform: 'cloudflare-pages',
-      database: 'd1',
-      timestamp: new Date().toISOString(),
-      notesCount: 0,
-      categoriesCount: 0,
-      databaseSize: 'N/A'
-    })
+  const info: any = {
+    name: 'XA Note',
+    version: packageJson.version,
+    platform: 'cloudflare-pages', // 标识为Cloudflare Pages环境
+    database: 'd1', // 标识使用D1数据库
+    timestamp: new Date().toISOString(),
+    databaseSize: 'N/A' // D1不提供文件大小信息
   }
+  const token = getCookie(c, 'auth_token')
+  const sessionId = getCookie(c, 'session_id')
+  const authenticated = !!token && !!sessionId
+    && !!(await verifyToken(token, c.env.JWT_SECRET))
+    && !!(await c.get('verifySession')?.(sessionId))
+  if (authenticated) {
+    try {
+      const notesCount = await db.prepare('SELECT COUNT(*) as count FROM notes').get() as any
+      const categoriesCount = await db.prepare('SELECT COUNT(*) as count FROM categories').get() as any
+      info.notesCount = notesCount?.count || 0
+      info.categoriesCount = categoriesCount?.count || 0
+    } catch { /* statistics are best-effort */ }
+  }
+  return c.json(info)
 })
-
 // 获取公共设置
 app.get('/api/settings/public', async (c) => {
   const db = c.get('db') as any
@@ -1007,12 +1044,12 @@ app.get('/api/settings/public', async (c) => {
       'upload.max_file_size'
     ]
     
+    // One query instead of one round-trip per key (this endpoint runs on every page load).
+    const rows = await db.prepare(`SELECT key, value FROM settings WHERE key IN (${settings.map(() => '?').join(',')})`).all(...settings) as any[]
+    const stored = new Map((rows || []).map((row: any) => [row.key, row.value]))
     const result: any = {}
-    for (const key of settings) {
-      const row = await db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as any
-      result[key] = row?.value || getDefaultValue(key)
-    }
-    
+    for (const key of settings) result[key] = stored.get(key) || getDefaultValue(key)
+
     return c.json(result)
   } catch (error) {
     return c.json({
@@ -1126,7 +1163,7 @@ app.post('/api/settings', requireAuth, async (c) => {
 })
 
 // Categories
-app.get('/api/categories', async (c) => {
+app.get('/api/categories', requireAuth, async (c) => {
   const db = c.get('db') as any
   const rows = await db.prepare('SELECT * FROM categories ORDER BY created_at').all()
   return c.json(rows)
@@ -1193,10 +1230,11 @@ app.delete('/api/categories/:id', requireAuth, async (c) => {
   // 获取分类信息用于日志
   const category = await db.prepare('SELECT * FROM categories WHERE id=?').get(id) as any
 
-  // 将该分类下的笔记转移到默认分类
-  await db.prepare('UPDATE notes SET category_id = ? WHERE category_id = ?').run('default', id)
+  // 将该分类下的笔记转移到默认分类；保留版本历史并保证同 ID 重建分类不会串版本
+  await moveCategoryNotes(db, id)
 
-  // 删除分类
+  // Keep trashed notes available under the default category after the category disappears.
+  await db.prepare("UPDATE trash SET category_id='default' WHERE category_id=?").run(id)
   await db.prepare('DELETE FROM categories WHERE id = ?').run(id)
 
   // 记录分类删除
@@ -1215,190 +1253,267 @@ app.delete('/api/categories/:id', requireAuth, async (c) => {
   return c.json({ ok: true })
 })
 
-// Notes
-app.get('/api/notes', async (c) => {
-  const db = c.get('db') as any
-  const categoryId = c.req.query('category')
+// Notes — list summaries are paginated; full text is fetched by ID.
+const PAGE_SIZE = 50
+function pageParams(c: any) {
+  const limit = Number(c.req.query('limit') ?? PAGE_SIZE)
+  const offset = Number(c.req.query('offset') ?? 0)
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) return null
+  return [limit, offset]
+}
 
-  const rows = categoryId
-    ? await db.prepare('SELECT * FROM notes WHERE category_id=? ORDER BY updated_at DESC').all(categoryId)
-    : await db.prepare('SELECT * FROM notes ORDER BY updated_at DESC').all()
-
-  return c.json(rows)
+app.get('/api/notes', authorizeNoteRoute, async (c) => {
+  try {
+    const offset = pageParams(c)
+    if (!offset) return c.json({ error: 'BAD_PARAMS' }, 400)
+    const db = c.get('db') as any
+    const category = c.req.query('category')
+    const changed = c.req.query('since')
+    const tag = c.req.query('tag')
+    const direction = c.req.query('dir') === 'asc' ? 'ASC' : 'DESC'
+    if (changed !== undefined && (!validRevision(Number(changed)) || c.req.query('since') === '')) return c.json({ error: 'BAD_PARAMS' }, 400)
+    const filters: string[] = []
+    const params: unknown[] = []
+    if (category === '__shared') {
+      filters.push('EXISTS (SELECT 1 FROM shares s WHERE s.note_id=notes.id AND (s.expires_at IS NULL OR s.expires_at > ?))')
+      params.push(Date.now())
+    } else if (category) { filters.push('category_id=?'); params.push(category) }
+    if (direction === 'ASC' && changed === undefined) {
+      const after = c.req.query('after') ?? '0'
+      if (!/^[0-9]+$/.test(after) || Number(after) > Date.now()) return c.json({ error: 'BAD_PARAMS' }, 400)
+      filters.push('updated_at>?'); params.push(Number(after))
+    }
+    if (c.req.query('before') !== undefined) {
+      const before = c.req.query('before')
+      if (!/^[0-9]+$/.test(before ?? '')) return c.json({ error: 'BAD_PARAMS' }, 400)
+      filters.push('updated_at<=?'); params.push(Number(before))
+      offset[1] = 0
+    }
+    if (tag) { filters.push("(',' || tags || ',') LIKE ? ESCAPE '\\'"); params.push(`%,${tag.replace(/[\\%_]/g, '\\$&')},%`) }
+    if (changed !== undefined) { filters.push('updated_at > ?'); params.push(Number(changed)) }
+    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : ''
+    const rows = await db.prepare(`SELECT ${NOTE_SUMMARY} FROM notes ${where} ORDER BY updated_at ${direction}, id ${direction} LIMIT ? OFFSET ?`).all(...params, ...offset)
+    // A short page already proves there is no next page; this avoids a second ordered OFFSET scan.
+    return c.json({ notes: rows, hasMore: rows.length === offset[0], nextOffset: offset[1] + rows.length })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.post('/api/notes', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const user = c.get('user')
-  const { categoryId } = await c.req.json()
-
-  const noteId = nanoid()
-  await db.prepare(`
-    INSERT INTO notes
-    (id, title, content, tags, category_id, created_at, updated_at)
-    VALUES (?, '', '', '', ?, ?, ?)
-  `).run(
-    noteId,
-    categoryId ?? 'default',
-    Date.now(),
-    Date.now()
-  )
-
-  // 记录笔记创建
-  await logAction(db, {
-    user_id: user.email || user.userId,
-    action: 'create_note',
-    target_type: 'note',
-    target_id: noteId,
-    details: { category_id: categoryId ?? 'default' },
-    ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-    user_agent: c.req.header('user-agent') || 'unknown'
-  })
-
-  return c.json({ ok: true })
+app.get('/api/notes/:id', authorizeNoteRoute, async (c) => {
+  try {
+    const note = await (c.get('db') as any).prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(c.req.param('id'))
+    return note ? c.json(note) : c.json({ error: 'NOT_FOUND' }, 404)
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.put('/api/notes/:id', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const id = c.req.param('id')
-  if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
-
-  const note = (await c.req.json()) as {
-    title: string
-    content: string
-    tags: string[]
-    category_id: string
-  }
-
-  await db.prepare(`
-    UPDATE notes
-    SET title=?, content=?, tags=?, category_id=?, updated_at=?
-    WHERE id=?
-  `).run(
-    note.title,
-    note.content,
-    note.tags?.join(',') ?? '',
-    note.category_id,
-    Date.now(),
-    id
-  )
-
-  return c.json({ ok: true })
+app.post('/api/notes', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const { categoryId } = await c.req.json()
+    const noteId = nanoid()
+    const now = Date.now()
+    const category = categoryId || 'default'
+    const created = await db.prepare(`
+      INSERT INTO notes (id, title, content, tags, category_id, created_at, updated_at)
+      SELECT ?, '', '', '', ?, ?, ? WHERE ? = 'default' OR EXISTS (SELECT 1 FROM categories WHERE id=?)
+    `).run(noteId, category, now, now, category, category)
+    if (created.changes !== 1) return c.json({ error: 'CATEGORY_NOT_FOUND' }, 404)
+    const note = { id: noteId, title: '', content: '', tags: '', category_id: category, created_at: now, updated_at: now, version_count: 0 }
+    await logNoteChange(c, db, 'create_note', note)
+    return c.json({ ok: true, noteId, note }, 201)
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.delete('/api/notes/:id', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const user = c.get('user')
-  const id = c.req.param('id')
-  if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
+app.put('/api/notes/:id', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const id = c.req.param('id')
+    const body = await c.req.json()
+    const now = Date.now()
+    let tags: string
+    let versioned = false
+    let input: import('./historical-notes.ts').VersionRequest | undefined
+    if (!versionChanged(body)) {
+      // Already-open tabs may still send a legacy full note.
+      if (!body || typeof body.title !== 'string' || typeof body.content !== 'string' || !Array.isArray(body.tags)) return c.json({ error: 'BAD_REQUEST' }, 400)
+      const untouched = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+      if (!untouched) return c.json({ error: 'NOT_FOUND' }, 404)
+      if (untouched.title === body.title && untouched.content === body.content && tagsForUpdate(body.tags) === untouched.tags && (untouched.category_id || 'default') === (body.category_id || 'default')) return c.json({ ok: true, unchanged: true, note: untouched })
+      tags = tagsForUpdate(body.tags)
+      const updated = await db.prepare(`UPDATE notes SET title=?,content=?,tags=?,category_id=?,updated_at=? WHERE id=?
+    AND ((?='default' OR EXISTS (SELECT 1 FROM categories WHERE id=?)) AND updated_at < ?)`).run(body.title, body.content, tags, body.category_id || 'default', now, id, body.category_id || 'default', body.category_id || 'default', now)
+      if (updated.changes !== 1) return c.json({ error: 'NOT_FOUND' }, 404)
+      const saved = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+      if (!saved || saved.updated_at !== now) return c.json({ error: 'CONFLICT' }, 409)
+      await db.prepare(`INSERT INTO note_versions (note_id, title, content, tags, category_id, note_created_at, updated_at, created_at)
+        SELECT id, title, content, tags, COALESCE(category_id, 'default'), created_at, updated_at, ?
+        FROM notes WHERE id=?`).run(now + 1, id)
+      await db.prepare(`DELETE FROM note_versions WHERE note_id=? AND seq NOT IN (
+        SELECT seq FROM note_versions WHERE note_id=? ORDER BY seq DESC LIMIT 50
+      )`).run(id, id)
+      const archived = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+      await logNoteChange(c, db, 'update_note', saved, { versioned: false })
+      return c.json({ ok: true, unchanged: false, note: archived })
+    } else {
+      if (!parseVersionRequest(body, true)) return c.json({ error: 'BAD_REQUEST' }, 400)
+      const parsed = parseVersionRequest(body, true)!
+      input = parsed
+      const categoryId = parsed.category_id as string
+      tags = tagsForUpdate(parsed.tags as string[])
+      versioned = true
+      const current = await db.prepare('SELECT id FROM notes WHERE id=?').get(id)
+      if (!current) return c.json({ error: 'NOT_FOUND' }, 404)
+      if (categoryId !== 'default' && !(await db.prepare('SELECT 1 AS present FROM categories WHERE id=?').get(categoryId))) return c.json({ error: 'CATEGORY_NOT_FOUND' }, 404)
+      const statements = createNoteStatements(db, id, { ...parsed, expectedVersionCount: parsed.expectedVersionCount ?? 0, tags }, now)
+      const results = await db.batch(statements)
+      const noteWritten = batchChanges(results[1]) === 1
+      if (!noteWritten) {
+        // Duplicate save with no content change is a harmless retry; any other stale revision is a conflict.
+        const note = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+        if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
+        const same = note.title === parsed.title && note.content === parsed.content && note.tags === tags && (note.category_id || 'default') === categoryId
+        if (same && note.updated_at === parsed.expectedUpdatedAt && note.version_count === parsed.expectedVersionCount) return c.json({ ok: true, unchanged: true, note })
+        return c.json({ error: 'CONFLICT' }, 409)
+      }
+    }
+    const note = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+    if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
+    await logNoteChange(c, db, 'update_note', note, { versioned })
+    return c.json({ ok: true, unchanged: false, note })
+  } catch (error) { return noteHttpError(c, error) }
+})
 
-  // 获取笔记信息
-  const note = await db.prepare('SELECT * FROM notes WHERE id=?').get(id) as any
-  if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
-
-  // 移动到回收站
-  await db.prepare(`
-    INSERT INTO trash (id, title, content, tags, category_id, created_at, updated_at, deleted_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    note.id,
-    note.title,
-    note.content,
-    note.tags,
-    note.category_id,
-    note.created_at,
-    note.updated_at,
-    Date.now()
-  )
-
-  // 从笔记表中删除
-  await db.prepare('DELETE FROM notes WHERE id=?').run(id)
-  
-  // 记录笔记删除
-  await logAction(db, {
-    user_id: user.email || user.userId,
-    action: 'delete_note',
-    target_type: 'note',
-    target_id: id,
-    details: { title: note.title, category_id: note.category_id },
-    ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-    user_agent: c.req.header('user-agent') || 'unknown'
-  })
-  
-  return c.json({ ok: true })
+app.delete('/api/notes/:id', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const id = c.req.param('id')
+    const note = await db.prepare('SELECT * FROM notes WHERE id=?').get(id)
+    if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
+    // Trash and removal must commit together, otherwise a retry cannot insert the same key.
+    await db.batch([
+      db.prepare(`INSERT INTO trash (id,title,content,tags,category_id,created_at,updated_at,deleted_at)
+        SELECT id,title,content,tags,COALESCE(category_id,'default'),created_at,updated_at,? FROM notes WHERE id=?
+        ON CONFLICT(id) DO UPDATE SET deleted_at=excluded.deleted_at`).bind(Date.now(), id),
+      db.prepare('DELETE FROM notes WHERE id=?').bind(id),
+      db.prepare('DELETE FROM shares WHERE note_id=?').bind(id)
+    ])
+    await logNoteChange(c, db, 'delete_note', note)
+    return c.json({ ok: true })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
 // Search
-app.get('/api/search', async (c) => {
-  const db = c.get('db') as any
-  const q = c.req.query('q')
-  if (!q) return c.json([])
-
-  // Use LIKE search for reliability
-  const searchTerm = `%${q}%`
-  const rows = await db.prepare(`
-    SELECT * FROM notes 
-    WHERE title LIKE ? OR content LIKE ? OR tags LIKE ?
-    ORDER BY updated_at DESC
-  `).all(searchTerm, searchTerm, searchTerm)
-  
-  return c.json(rows)
+app.get('/api/search', authorizeNoteRoute, async (c) => {
+  try {
+    const offset = pageParams(c)
+    if (!offset) return c.json({ error: 'BAD_PARAMS' }, 400)
+    const db = c.get('db') as any
+    const q = c.req.query('q')?.trim()
+    if (!q) return c.json([])
+    const searchTerm = `%${q.replace(/[\\%_]/g, '\\$&')}%`
+    const rows = await db.prepare(`
+      SELECT ${NOTE_SUMMARY} FROM notes
+      WHERE title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
+      ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?
+    `).all(searchTerm, searchTerm, searchTerm, ...offset)
+    return c.json(rows)
+  } catch (error) { return noteHttpError(c, error) }
 })
 
 // Share
-app.post('/api/share/:id', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const user = c.get('user')
-  const id = c.req.param('id')
-  if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
+app.post('/api/share/:id', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const user = c.get('user')
+    const id = c.req.param('id')
+    if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
+    const body = (await c.req.json()) as { password?: string; expiresAt?: number }
+    // Only a finite millisecond timestamp is meaningful; anything else is stored as "never expires".
+    if (body?.expiresAt !== undefined && body?.expiresAt !== null && !(typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt) && body.expiresAt > 0)) {
+      return c.json({ error: 'BAD_REQUEST' }, 400)
+    }
+    if (!(await db.prepare('SELECT 1 FROM notes WHERE id=?').get(id))) return c.json({ error: 'NOT_FOUND' }, 404)
 
-  const body = (await c.req.json()) as {
-    password?: string
-    expiresAt?: number
-  }
+    const code = nanoid(8)
+    // Store only a salted PBKDF2 hash; an empty password means the share is public.
+    const passwordHash = body.password ? await hashPassword(String(body.password)) : null
+    await db.prepare(`INSERT INTO shares (id, note_id, password, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run(code, id, passwordHash, body.expiresAt ?? null, Date.now())
 
-  const code = nanoid(8)
-
-  await db.prepare(`
-    INSERT INTO shares (id, note_id, password, expires_at, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(
-    code,
-    id,
-    body.password ?? null,
-    body.expiresAt ?? null,
-    Date.now()
-  )
-
-  // 记录分享创建
-  await logAction(db, {
-    user_id: user.email || user.userId,
-    action: 'create_share',
-    target_type: 'share',
-    target_id: code,
-    details: { 
-      note_id: id,
-      has_password: !!body.password,
-      expires_at: body.expiresAt
-    },
-    ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-    user_agent: c.req.header('user-agent') || 'unknown'
-  })
-
-  return c.json({ code })
+    // 记录分享创建
+    await logAction(db, {
+      user_id: user.email || user.userId,
+      action: 'create_share',
+      target_type: 'share',
+      target_id: code,
+      details: { note_id: id, has_password: !!body.password, expires_at: body.expiresAt },
+      ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
+      user_agent: c.req.header('user-agent') || 'unknown'
+    })
+    return c.json({ code })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.get('/api/shares', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const noteId = c.req.query('note_id')
-  if (!noteId) return c.json({ error: 'BAD_REQUEST' }, 400)
-
-  const shares = await db.prepare('SELECT * FROM shares WHERE note_id=? ORDER BY created_at DESC').all(noteId)
-
-  return c.json(shares)
+app.get('/api/shares', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const noteId = c.req.query('note_id')
+    if (!noteId) return c.json({ error: 'BAD_REQUEST' }, 400)
+    // Expired shares are invisible everywhere, including the shared-notes counter (__list).
+    const shares = await db.prepare(`
+      SELECT s.id, s.note_id, s.expires_at, s.created_at, CASE WHEN s.password IS NOT NULL THEN 1 ELSE NULL END AS has_password
+      FROM shares s JOIN notes n ON n.id=s.note_id
+      WHERE ${noteId === '__list' ? '(s.expires_at IS NULL OR s.expires_at > ?)' : 's.note_id=? AND (s.expires_at IS NULL OR s.expires_at > ?)'}
+      ORDER BY s.created_at DESC, s.id DESC ${noteId === '__list' ? 'LIMIT 500' : ''}
+    `).all(...(noteId === '__list' ? [Date.now()] : [noteId, Date.now()]))
+    // Never expose the password hash; `password` is kept as a truthy marker for the lock icon.
+    return c.json(shares.map((share: any) => ({ id: share.id, note_id: share.note_id, expires_at: share.expires_at, created_at: share.created_at, has_password: !!share.has_password, password: share.has_password ? 1 : null })))
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.delete('/api/shares/:id', requireAuth, async (c) => {
+app.get('/api/notes/:id/versions', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const note = await db.prepare('SELECT id FROM notes WHERE id=?').get(c.req.param('id'))
+    if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
+    const versions = await db.prepare(`${HISTORY_LIST} WHERE note_id=? ORDER BY seq DESC LIMIT 50`).all(c.req.param('id'))
+    return c.json(versions)
+  } catch (error) { return noteHttpError(c, error) }
+})
+
+app.get('/api/notes/:id/versions/:version', authorizeNoteRoute, async (c) => {
+  try {
+    const version = Number(c.req.param('version'))
+    if (!validRevision(version) || version === 0 || !/^[0-9]+$/.test(c.req.param('version'))) return c.json({ error: 'BAD_REQUEST' }, 400)
+    const row = await (c.get('db') as any).prepare(`SELECT seq AS id, note_id, title, content, tags, category_id, updated_at, created_at FROM note_versions WHERE note_id=? AND seq=?`).get(c.req.param('id'), version)
+    return row ? c.json(row) : c.json({ error: 'NOT_FOUND' }, 404)
+  } catch (error) { return noteHttpError(c, error) }
+})
+
+app.post('/api/notes/:id/versions/:version/restore', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const id = c.req.param('id')
+    const version = Number(c.req.param('version'))
+    if (!validRevision(version) || version === 0 || !/^[0-9]+$/.test(c.req.param('version'))) return c.json({ error: 'BAD_REQUEST' }, 400)
+    const body = await c.req.json()
+    if (!parseVersionRequest(body)) return c.json({ error: 'BAD_REQUEST' }, 400)
+    const parsed = parseVersionRequest(body)!
+    const current = await db.prepare('SELECT id FROM notes WHERE id=?').get(id)
+    if (!current) return c.json({ error: 'NOT_FOUND' }, 404)
+    const selected = await db.prepare('SELECT title,content,tags,category_id FROM note_versions WHERE seq=? AND note_id=?').get(version, id)
+    if (!selected) return c.json({ error: 'NOT_FOUND' }, 404)
+    const now = Date.now()
+    const statements = restoreHistoryStatements(db, id, version, { ...parsed, ...selected }, now)
+    const results = await db.batch(statements)
+    if (!ensureWriteResult(results, 0) || batchChanges(results[1]) !== 1) return c.json({ error: 'CONFLICT' }, 409)
+    const note = await db.prepare(`SELECT *, ${HISTORY_USAGE} FROM notes WHERE id=?`).get(id)
+    if (!note || note.updated_at !== now) return c.json({ error: 'CONFLICT' }, 409)
+    await logNoteChange(c, db, 'restore_note_version', note, { restored_from: version })
+    return c.json({ ok: true, note })
+  } catch (error) { return noteHttpError(c, error) }
+})
+
+app.delete('/api/shares/:id', authorizeNoteRoute, async (c) => {
   const db = c.get('db') as any
   const user = c.get('user')
   const id = c.req.param('id')
@@ -1442,11 +1557,20 @@ app.post('/api/share/:code/view', async (c) => {
     return c.json({ error: 'EXPIRED' }, 403)
   }
 
-  if (share.password && share.password !== body.password) {
-    return c.json({ error: 'PASSWORD_REQUIRED' }, 401)
+  if (share.password) {
+    const input = typeof body?.password === 'string' ? body.password : ''
+    const ok = isPasswordHash(share.password)
+      ? await comparePassword(input, share.password)
+      : timingSafeEqual(input, share.password)
+    if (!ok) return c.json({ error: 'PASSWORD_REQUIRED' }, 401)
+    // Legacy plaintext rows are upgraded to a hash after a successful view.
+    if (!isPasswordHash(share.password)) {
+      await db.prepare('UPDATE shares SET password=? WHERE id=?').run(await hashPassword(input), code).catch(() => {})
+    }
   }
 
   const note = await db.prepare('SELECT * FROM notes WHERE id=?').get(share.note_id) as any
+  if (!note) return c.json({ error: 'NOT_FOUND' }, 404)
 
   // 记录分享查看（匿名用户）
   await logAction(db, {
@@ -1464,31 +1588,23 @@ app.post('/api/share/:code/view', async (c) => {
 
 // Captcha API
 app.get('/api/captcha', (c) => {
-  // Simple SVG captcha implementation for Cloudflare Pages
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-  let captchaText = ''
-  for (let i = 0; i < 4; i++) {
-    captchaText += chars.charAt(Math.floor(Math.random() * chars.length))
-  }
+  // Harder-to-OCR SVG captcha: 5 chars, per-character rotation/skew, noise curves and displacement.
+  const { text: captchaText, svg } = generateCaptcha(5)
 
-  const svg = `<svg width="120" height="40" xmlns="http://www.w3.org/2000/svg">
-    <rect width="120" height="40" fill="#f4f4f5"/>
-    <text x="60" y="25" font-family="Arial" font-size="18" text-anchor="middle" fill="#333">${captchaText}</text>
-    <line x1="10" y1="15" x2="110" y2="25" stroke="#ccc" stroke-width="1"/>
-    <line x1="20" y1="30" x2="100" y2="10" stroke="#ccc" stroke-width="1"/>
-  </svg>`
-
-  // Save to cookie (5 minutes)
+  // Save to cookie (5 minutes); the login handler compares case-insensitively.
   setCookie(c, 'captcha', captchaText.toLowerCase(), {
     httpOnly: true,
     maxAge: 300,
     path: '/'
   })
 
+  // Do not let any cache serve a stale challenge for a different cookie/session.
+  c.header('Cache-Control', 'no-store')
   return c.json({ svg })
 })
 
 // GitHub OAuth debug endpoint
+// No credential or email exposure in this diagnostic: the browser tab shows it without authentication.
 app.get('/api/auth/github/debug', requireInstallation, async (c) => {
   const db = c.get('db') as any
   
@@ -1511,7 +1627,9 @@ app.get('/api/auth/github/debug', requireInstallation, async (c) => {
 })
 
 // Auth cleanup endpoint
-app.post('/api/auth/cleanup', (c) => {
+app.post('/api/auth/cleanup', async (c) => {
+  // Revoke the server-side session as well as clearing the cookies.
+  await destroySession(c.get('db'), getCookie(c, 'session_id'))
   // Clear all possible auth cookies
   deleteCookie(c, 'auth_token', { path: '/' })
   deleteCookie(c, 'session_id', { path: '/' })
@@ -1520,86 +1638,60 @@ app.post('/api/auth/cleanup', (c) => {
 })
 
 // Trash management APIs
-app.get('/api/trash', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const rows = await db.prepare('SELECT * FROM trash ORDER BY deleted_at DESC').all()
-  return c.json(rows)
+app.get('/api/trash', authorizeNoteRoute, async (c) => {
+  try {
+    const offset = pageParams(c)
+    if (!offset) return c.json({ error: 'BAD_PARAMS' }, 400)
+    const rows = await (c.get('db') as any).prepare('SELECT id,title,content,tags,category_id,created_at,updated_at,deleted_at FROM trash ORDER BY deleted_at DESC, id DESC LIMIT ? OFFSET ?').all(...offset)
+    return c.json(rows)
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.post('/api/trash/:id/restore', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const user = c.get('user')
-  const id = c.req.param('id')
-  if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
-
-  // Get note from trash
-  const trashNote = await db.prepare('SELECT * FROM trash WHERE id=?').get(id) as any
-  if (!trashNote) return c.json({ error: 'NOT_FOUND' }, 404)
-
-  // Restore to notes table
-  await db.prepare(`
-    INSERT INTO notes (id, title, content, tags, category_id, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    trashNote.id,
-    trashNote.title,
-    trashNote.content,
-    trashNote.tags,
-    trashNote.category_id,
-    trashNote.created_at,
-    Date.now() // Update modification time
-  )
-
-  // Remove from trash
-  await db.prepare('DELETE FROM trash WHERE id=?').run(id)
-  
-  // 记录笔记恢复
-  await logAction(db, {
-    user_id: user.email || user.userId,
-    action: 'restore_note',
-    target_type: 'note',
-    target_id: id,
-    details: { title: trashNote.title, category_id: trashNote.category_id },
-    ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-    user_agent: c.req.header('user-agent') || 'unknown'
-  })
-  
-  return c.json({ ok: true })
+app.post('/api/trash/:id/restore', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const id = c.req.param('id')
+    if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
+    const trashNote = await db.prepare('SELECT * FROM trash WHERE id=?').get(id) as any
+    if (!trashNote) return c.json({ error: 'NOT_FOUND' }, 404)
+    // Restore the exact trash snapshot in one batch; no overwrite if the ID already exists.
+    const now = Date.now()
+    const restored = await db.batch([
+      db.prepare(`INSERT INTO notes (id,title,content,tags,category_id,created_at,updated_at)
+        SELECT id,title,content,tags,COALESCE((SELECT id FROM categories WHERE id=?),'default'),created_at,?
+        FROM trash WHERE id=? AND NOT EXISTS (SELECT 1 FROM notes WHERE id=?)`).bind(trashNote.category_id, now, id, id),
+      db.prepare('DELETE FROM trash WHERE id=?').bind(id)
+    ])
+    if (!restored || batchChanges(restored[0]) !== 1) return c.json({ error: 'ALREADY_EXISTS' }, 409)
+    await logNoteChange(c, db, 'restore_note', { ...trashNote, category_id: trashNote.category_id || 'default' })
+    return c.json({ ok: true })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.delete('/api/trash/:id', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  const user = c.get('user')
-  const id = c.req.param('id')
-  if (!id) return c.json({ error: 'BAD_REQUEST' }, 400)
-
-  // 获取笔记信息用于日志
-  const trashNote = await db.prepare('SELECT * FROM trash WHERE id=?').get(id) as any
-
-  // Permanently delete
-  await db.prepare('DELETE FROM trash WHERE id=?').run(id)
-
-  // 记录永久删除
-  if (trashNote) {
-    await logAction(db, {
-      user_id: user.email || user.userId,
-      action: 'permanent_delete_note',
-      target_type: 'note',
-      target_id: id,
-      details: { title: trashNote.title, category_id: trashNote.category_id },
-      ip_address: c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown',
-      user_agent: c.req.header('user-agent') || 'unknown'
-    })
-  }
-
-  return c.json({ ok: true })
+app.delete('/api/trash/:id', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const id = c.req.param('id')
+    const trashNote = await db.prepare('SELECT * FROM trash WHERE id=?').get(id) as any
+    if (!trashNote) return c.json({ error: 'NOT_FOUND' }, 404)
+    await db.batch([
+      db.prepare('DELETE FROM note_versions WHERE note_id=?').bind(id),
+      db.prepare('DELETE FROM trash WHERE id=?').bind(id)
+    ])
+    await logNoteChange(c, db, 'permanent_delete_note', trashNote)
+    return c.json({ ok: true })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
-app.delete('/api/trash', requireAuth, async (c) => {
-  const db = c.get('db') as any
-  // Empty trash
-  await db.prepare('DELETE FROM trash').run()
-  return c.json({ ok: true })
+app.delete('/api/trash', authorizeNoteRoute, async (c) => {
+  try {
+    const db = c.get('db') as any
+    const results = await db.batch([
+      db.prepare('DELETE FROM note_versions WHERE note_id IN (SELECT id FROM trash)'),
+      db.prepare('DELETE FROM trash')
+    ])
+    return c.json({ ok: true, deleted: batchChanges(results[1]) })
+  } catch (error) { return noteHttpError(c, error) }
 })
 
 // SEO routes
@@ -1717,21 +1809,6 @@ Sitemap: ${baseUrl}/sitemap.xml`
     headers: {
       'Content-Type': 'text/plain',
       'Cache-Control': 'public, max-age=86400' // Cache for 24 hours
-    }
-  })
-})
-
-// Debug environment endpoint
-app.get('/api/debug/env', (c) => {
-  const db = c.get('db')
-  return c.json({
-    hasDB: !!db,
-    dbType: 'D1',
-    platform: 'cloudflare-pages',
-    timestamp: new Date().toISOString(),
-    env: {
-      hasDB: !!c.env.DB,
-      hasJWTSecret: !!c.env.JWT_SECRET
     }
   })
 })

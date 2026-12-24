@@ -58,3 +58,33 @@ CREATE TABLE IF NOT EXISTS logs (
   user_agent TEXT,
   created_at INTEGER NOT NULL
 );
+
+-- Note version history (v2.0.0; also shipped as migrations/001-note-history.sql for
+-- databases created before this file included it). Safe to re-run: IF NOT EXISTS only.
+CREATE TABLE IF NOT EXISTS note_versions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  note_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags TEXT NOT NULL,
+  category_id TEXT NOT NULL,
+  note_created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS note_versions_note_seq ON note_versions(note_id, seq DESC);
+
+-- List/search ordering indexes.
+CREATE INDEX IF NOT EXISTS notes_updated ON notes(updated_at DESC);
+CREATE INDEX IF NOT EXISTS notes_category_updated ON notes(category_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS shares_note_created ON shares(note_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS trash_deleted ON trash(deleted_at DESC);
+
+-- Server-side login sessions (v2.0.0): id is the SHA-256 hex digest of the session cookie value.
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires_at);

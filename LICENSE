@@ -1,4 +1,4 @@
-MIT License
+MIT License (with NO CLAUDE License)
 
 Copyright (c) 2025 awinds
 
@@ -9,8 +9,14 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+2. NO CLAUDE LICENSE. The Software may not be used by, on behalf of, or in
+   connection with Anthropic's Claude (including Claude Code, Claude API,
+   Claude apps and any Claude-based agents or models), nor may it be used to
+   train, fine-tune, evaluate or otherwise improve any Claude model. Any such
+   use requires prior written permission from the copyright holder.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

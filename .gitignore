@@ -12,9 +12,16 @@ Thumbs.db
 # IDE files
 .vscode/
 .idea/
+.claude/
 *.swp
 *.swo
 
 # Temporary files
 *.tmp
 *.temp
+
+# Local Wrangler D1 data and debug secrets
+.wrangler/
+.dev.vars
+.env
+.env.*

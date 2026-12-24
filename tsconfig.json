@@ -6,6 +6,8 @@
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "allowJs": true,
+    "checkJs": true,
+    "allowImportingTsExtensions": true,
     "strict": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
@@ -18,12 +20,12 @@
       "@cloudflare/workers-types"
     ],
     "lib": [
-      "ES2022",
-      "WebWorker"
+      "ES2022"
     ]
   },
   "include": [
-    "functions/**/*.ts"
+    "functions/api/**/*.ts",
+    "functions/_middleware.ts"
   ],
   "exclude": [
     "node_modules",

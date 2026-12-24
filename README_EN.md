@@ -1,12 +1,12 @@
-[中文](README.md) | Endlish
+[中文](README.md) | English
 
 # XA Note
 
 XA Note is a **lightweight, fully self-hosted personal note-taking system**, designed for users who prioritize **privacy, security, and full control**. You deploy and manage it entirely on your own infrastructure. It supports Markdown editing, category management, tagging, and full-text search—offering a smooth writing experience and clear knowledge organization.
 
-Author's Blog: [https://www.xiaoa.me](https://www.xiaoa.me)
+Author's Blog: [https://www.halfidle.com](https://www.halfidle.com)
 
-If you find this project helpful, please give it a `Star` ⭐!
+If you find this project helpful, please give it a `Star`.
 
 ![](screenshot.png)
 
@@ -43,14 +43,33 @@ If you find this project helpful, please give it a `Star` ⭐!
 - **Keyboard shortcuts**: Boost productivity with hotkeys
 - **System monitoring**: Built-in log management with filtering and viewing capabilities
 
----
+## 📌 What's New in 2.0.1
+
+- **Version history**: Saves automatically keep historical versions, which can be previewed and restored.
+- **UI refinement**: Smaller fonts in the note list, note view/editor and categories; a more compact layout.
+- **Security hardening**: Fixed a routing leak in the previous server versions.
+- **Deployment**:
+  - Docker image updated to `awinds/xa-note:2.0.1` (`latest` also points to 2.0.1);
 
 ## 🚀 Quick Deployment Guide
+
+### Local Development
+
+Requires Node.js 22.18 or newer. Install dependencies and start on first run:
+
+```bash
+npm ci
+npm run dev:cloudflare
+```
+
+Open <http://localhost:8790>. The script persists the local D1 database in `.wrangler/state` (on first start it applies `d1-init.sql` and any missing upgrades in `migrations/`, without clearing existing notes); use `--port` or `PORT` to change the port, and `--ip 0.0.0.0` to expose it on the network (set a separate `JWT_SECRET` as well, e.g. in `.dev.vars`).
+
+> For local testing only: data lives in `.wrangler/`, not in the production D1.
 
 ### Method 1: Deploy on Cloudflare
 
 #### Step 1: Fork This Repository
-Please fork this repo—and don’t forget to give it a `Star`! ⭐
+Please fork this repo—and don't forget to give it a `Star`!
 
 #### Step 2: Create a D1 Database
 Manually create a D1 database named: `xa-note-db`
@@ -62,11 +81,11 @@ wrangler d1 create xa-note-db
 ```
 
 #### Step 3: Import Database Schema
-Manually copy and paste the contents of `d1-init.sql` (*6 tables*) into the D1 console,
+Manually copy and paste the contents of `d1-init.sql` (*7 tables*) into the D1 console,
 
 *Or* import via CLI:
 ```bash
-# Initialize database with schema and default data
+# Initialize the database schema with default data and upgrade a 1.0.0 database
 wrangler d1 execute xa-note-db --file=d1-init.sql
 ```
 
@@ -85,7 +104,7 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 3. Add a **D1 Database** binding:
    - **Variable name**: `DB`
    - **D1 Database**: `xa-note-db`
-4. Go to **Deployments** > **All deployments**, find the latest deployment, and click **Redeploy**  
+4. Go to **Deployments** > **All deployments**, find the latest deployment, and click **Redeploy**
    *(Note: After binding a D1 database, you must trigger a new deployment for the binding to take effect)*
 
 #### Step 6: Post-Deployment Steps
@@ -98,6 +117,8 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 ---
 
 ### Method 2: Docker Deployment
+
+> Current version **2.0.1**; `latest` and `2.0.1` point to the same image. Upgrading from 2.0.0: `docker pull awinds/xa-note:latest` first, then remove the old container and `docker run` again with the same `-p/-v/-e` arguments (keeping the `/var/xa-note/data` volume preserves your data).
 
 #### **One-Command Deployment**
 ```bash
@@ -141,7 +162,7 @@ services:
 server {
     listen 443 ssl;
     server_name your-domain.com;
-    
+
     location / {
         proxy_pass http://localhost:9915;
         proxy_set_header Host $host;
@@ -154,18 +175,18 @@ server {
 
 ## 📄 License
 
-This project is licensed under the MIT License.
+This project is licensed under the MIT License (with a NO CLAUDE License). See the [LICENSE](LICENSE) file for details.
 
 ## 🙏 Acknowledgements
 
 Thanks to all contributors of the open-source ecosystem. XA Note leverages the following excellent open-source projects:
 
-- React – UI library  
-- TypeScript – Typed JavaScript  
-- Vite – Next-gen build tool  
-- Hono – Lightweight web framework  
-- Tailwind CSS – Utility-first CSS framework  
-- SQLite – Embedded database  
+- React – UI library
+- TypeScript – Typed JavaScript
+- Vite – Next-gen build tool
+- Hono – Simple, fast web framework
+- Tailwind CSS – Utility-first CSS framework
+- SQLite – Embedded database
 
 ---
 

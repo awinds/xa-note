@@ -2,7 +2,9 @@
 import { Hono } from 'hono'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
 import { nanoid } from 'nanoid'
-import packageJson from '../../package.json' with { type: 'json' }
+// 版本号与 package.json 保持一致（不使用 JSON import attributes：Cloudflare Pages 构建用的旧版
+// wrangler/esbuild 不支持 `import ... with { type: 'json' }` 语法）。
+const APP_VERSION = '2.0.1'
 import {
   HISTORY_LIST, HISTORY_USAGE, NOTE_SUMMARY, NOTE_OPERATIONS_SCHEMA, HISTORY_COUNT,
   atomic, authorizeNoteRoute, batchChanges, createNoteStatements, ensureWriteResult, initNoteOperations,
@@ -436,7 +438,7 @@ const preventReinstall = async (c: any, next: any) => {
 app.get('/api/health', (c) => {
   return c.json({ 
     status: 'ok', 
-    version: packageJson.version,
+    version: APP_VERSION,
     platform: 'cloudflare-pages',
     database: 'd1',
     timestamp: new Date().toISOString()
@@ -1006,7 +1008,7 @@ app.get('/api/system/info', async (c) => {
   const db = c.get('db') as any
   const info: any = {
     name: 'XA Note',
-    version: packageJson.version,
+    version: APP_VERSION,
     platform: 'cloudflare-pages', // 标识为Cloudflare Pages环境
     database: 'd1', // 标识使用D1数据库
     timestamp: new Date().toISOString(),

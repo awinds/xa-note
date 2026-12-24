@@ -107,6 +107,8 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 4. Go to **Deployments** > **All deployments**, find the latest deployment, and click **Redeploy**
    *(Note: After binding a D1 database, you must trigger a new deployment for the binding to take effect)*
 
+> Note: configure the D1 binding in the dashboard only—do not commit `wrangler.jsonc` / `wrangler.toml` to the repository. If their `database_id` is not a real UUID (e.g. the database name `xa-note-db`), the Pages build fails with `Invalid database UUID`.
+
 #### Step 6: Post-Deployment Steps
 
 1. **Visit your site**: `https://your-project.pages.dev`

@@ -101,11 +101,13 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 
 #### 步骤 5: 配置环境变量（控制台）
 1. 前往 **Cloudflare 控制台** > **Workers和Pages** > **xa-note**
-2. 前往 **设置** > **绑定** 
-5. 添加 **D1数据库**：
+2. 前往 **设置** > **绑定**
+3. 添加 **D1数据库**：
    - **变量名**: `DB`
    - **D1 数据库**: `xa-note-db`
-6. 导航到 **部署** > **所有部署**，最新的部署... `重试部署`（d1数据库绑定后必须重新部署）
+4. 导航到 **部署** > **所有部署**，最新的部署... `重试部署`（d1数据库绑定后必须重新部署）
+
+> 注意：D1 绑定在控制台配置即可，请勿在仓库中提交 `wrangler.jsonc` / `wrangler.toml`。如果其中的 `database_id` 不是真实的 UUID（例如写成数据库名 `xa-note-db`），Pages 构建会报 `Invalid database UUID` 并导致部署失败。
 
 
 #### 步骤 6: 部署后操作

@@ -95,7 +95,7 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 2. 连接你的 Git 仓库
 3. 配置 **构建设置**：
    - **框架预设**: `None`
-   - **构建命令**: `npm install`
+   - **构建命令**: `npm run build`（该命令不依赖 devDependencies，Cloudflare 生产构建可直接通过）
    - **构建输出目录**: `.`（当前目录）
    - **根目录**: `/`（仓库根目录）
 

@@ -94,7 +94,7 @@ wrangler d1 execute xa-note-db --file=d1-init.sql
 2. Connect your Git repository
 3. Configure **Build settings**:
    - **Framework preset**: `None`
-   - **Build command**: `npm install`
+   - **Build command**: `npm run build` (does not require devDependencies, so it passes on Cloudflare's production build)
    - **Build output directory**: `.` (current directory)
    - **Root directory**: `/` (repository root)
 

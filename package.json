@@ -1,6 +1,6 @@
 {
   "name": "xa-note-pages",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "XA Note - Cloudflare Pages Deployment",
   "type": "module",
   "scripts": {
